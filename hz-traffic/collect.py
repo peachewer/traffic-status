@@ -61,6 +61,7 @@ EXPECTED_HEADER = [
     "status_code",
     "status_text",
     "angle",
+    "speed",
 ]
 STATUS_MAP = {
     "0": "未知",
@@ -363,8 +364,11 @@ def normalized_rows(
             direction = to_text(road.get("direction"))
             name = to_text(road.get("name"))
             status_code = to_text(road.get("status"))
+            if status_code == "0":
+                continue
             status_text = STATUS_MAP.get(status_code, "")
             angle = to_text(road.get("angle"))
+            speed = to_text(road.get("speed"))
             lcodes = to_text(road.get("lcodes"))
 
             if lcodes:
@@ -382,6 +386,7 @@ def normalized_rows(
                 status_code,
                 status_text,
                 angle,
+                speed,
             ])
 
     return rows
