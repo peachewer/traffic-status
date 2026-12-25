@@ -1,9 +1,9 @@
 name: 杭州滨江双圆路况采集
 
 on:
-  schedule:
+  #schedule:
     # 每 15 分钟触发一次；脚本按 +8 分钟后向下取整整刻。
-    - cron: "7,22,37,52 * * * *"
+    #- cron: "7,22,37,52 * * * *"
   workflow_dispatch:
 
 permissions:
