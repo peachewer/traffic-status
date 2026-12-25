@@ -1,0 +1,12 @@
+{
+  "completed": {
+    "2026-12-25 20:45": true
+  },
+  "usage": {
+    "2026-12-25": {
+      "AMAP_KEY1": 1,
+      "AMAP_KEY2": 1
+    }
+  },
+  "version": 2
+}
