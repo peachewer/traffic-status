@@ -19,10 +19,14 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: 检出仓库
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
+        with:
+          # 自动 rebase 前需要完整历史，避免浅克隆导致 Git 以 128 退出。
+          fetch-depth: 0
+          persist-credentials: true
 
       - name: 准备 Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
 
@@ -35,6 +39,9 @@ jobs:
 
       - name: 提交数据
         if: always()
+        shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: "0"
         run: |
           set -euo pipefail
           git config user.name "hz-traffic-bot"
@@ -48,9 +55,11 @@ jobs:
 
           git commit -m "data: $(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M') 滨江路况"
 
+          branch="${GITHUB_REF_NAME}"
           for attempt in 1 2 3; do
-            if git pull --rebase --autostash origin "${GITHUB_REF_NAME}"; then
-              if git push origin "HEAD:${GITHUB_REF_NAME}"; then
+            echo "同步 origin/${branch}，第 ${attempt} 次"
+            if git fetch origin "${branch}" && git rebase "origin/${branch}"; then
+              if git push origin "HEAD:${branch}"; then
                 exit 0
               fi
             else
@@ -59,5 +68,5 @@ jobs:
             sleep $((attempt * 5))
           done
 
-          echo "数据推送失败" >&2
+          echo "数据同步或推送失败：请检查 Actions 写入权限、分支保护和 GITHUB_TOKEN 权限。" >&2
           exit 1
