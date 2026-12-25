@@ -1,274 +1,525 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-杭州主城区实时路况采集（高德交通态势 · 矩形/圆形/指定线路）
-用于 GitHub Actions 定时运行，仅用标准库，无需 pip 安装。
+杭州滨江双圆实时路况采集（高德交通态势 · 圆形区域）
 
-数据落盘：
-  data/tiles_YYYY-MM-DD.csv   区域级：每次查询的整体评价（拥堵百分比/等级）
-  data/roads_YYYY-MM-DD.csv   路段级：每段路的 lcodes/方向/拥堵等级/速度
-  data/_state.json            各切片上次采集时间（用于漂移容忍的间隔门控）
-  data/_usage_YYYY-MM-DD_*.txt 各接口当日调用计数
-  logs/errors.log             失败记录
+仅使用 Python 标准库。正式运行时分别使用 AMAP_KEY1、AMAP_KEY2 查询两个圆，
+按北京时间整刻写入 data/滨江_YYYY-MM-DD.csv。
 """
 
+from __future__ import annotations
+
 import argparse
-import collections
 import csv
 import json
 import os
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from typing import Any, Callable
 
-# ---------------- 配置 ----------------
-KEY = os.environ.get("AMAP_KEY", "")
-URL_RECT = "https://restapi.amap.com/v3/traffic/status/rectangle"
+
 URL_CIRCLE = "https://restapi.amap.com/v3/traffic/status/circle"
-URL_ROAD = "https://restapi.amap.com/v3/traffic/status/road"
-LEVEL = 4          # 1高速 2快速路/国道 3高速辅路 4主要道路 5一般 6无名（包含关系）
+LEVEL = 4
 TZ = timezone(timedelta(hours=8))
 
-# 配额约束：高级服务按接口分别计费，各 100 次/日
-#   矩形区域 100/日 -> 2 片 × 48 轮 = 96
-#   圆形区域 100/日 -> 1 片 × 48 轮 = 48
-#   指定线路 100/日 -> 1 条 × 96 轮 = 96（15 分钟粒度）
-# 三个接口互不占用，合计 240 次/日
-TILES = [
-    {"id": "C01_城西", "type": "rect", "rect": "120.10,30.24;120.15,30.28", "every": 30},
-    {"id": "C02_中心", "type": "rect", "rect": "120.15,30.24;120.20,30.28", "every": 30},
-    {"id": "C03_滨江", "type": "circle", "location": "120.19,30.21", "radius": 4500, "every": 30},
-    {"id": "R01_天目山路", "type": "road", "name": "天目山路", "adcode": "330100", "every": 15},
+# GitHub cron 为 7,22,37,52 分触发，比目标整刻提前约 8 分钟。
+# 加上这段提前量后向下取整，可把正常执行及 14 分钟内的延迟归回预定整刻。
+INTERVAL_MINUTES = 15
+SCHEDULE_LEAD_MINUTES = 8
+TARGET_WINDOW_START_MINUTES = 0
+TARGET_WINDOW_END_MINUTES = 23 * 60 + 45
+
+MAX_CALLS_PER_KEY_PER_DAY = 100
+MAX_ATTEMPTS = 3
+REQUEST_TIMEOUT_SECONDS = 15
+
+# 请在启用正式采集前填写两个圆。location 为“经度,纬度”，radius 单位为米。
+# 明文 Key 调试（--key）只使用第一项，因此不会要求第二项已经填写。
+CIRCLES = [
+    {
+        "label": "第一个圆",
+        "location": "120.170729,30.274322",
+        "radius": "5000",
+        "key_env": "AMAP_KEY1",
+    },
+    {
+        "label": "第二个圆",
+        "location": "120.188361,30.172986",
+        "radius": "5000",
+        "key_env": "AMAP_KEY2",
+    },
 ]
-INTERVAL_MIN = 15
 
-BASE = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(BASE, "data")
-LOG_DIR = os.path.join(BASE, "logs")
+EXPECTED_HEADER = [
+    "time",
+    "direction",
+    "name",
+    "status_code",
+    "status_text",
+    "angle",
+]
+STATUS_MAP = {
+    "0": "未知",
+    "1": "畅通",
+    "2": "缓行",
+    "3": "拥堵",
+    "4": "严重拥堵",
+}
+NON_RETRYABLE_INFOCODES = {"10001", "10002", "10003", "10007", "10009", "10044"}
 
-STATUS_MAP = {"0": "未知", "1": "畅通", "2": "缓行", "3": "拥堵"}
-EXHAUSTED = set()   # 本轮已超限的接口，避免对同一接口重复空转
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(BASE_DIR, "data")
+LOG_DIR = os.path.join(BASE_DIR, "logs")
+STATE_PATH = os.path.join(DATA_DIR, "_state.json")
+STATE_VERSION = 2
 
 
-def build_tiles():
-    return TILES
+class ConfigError(ValueError):
+    """本地配置或状态文件不可用。"""
 
 
-def fetch(tile, timeout=15, retries=2):
-    """按切片类型请求矩形或圆形交通态势，失败重试。返回 trafficinfo 字典或 None。"""
-    if tile.get("type") == "circle":
-        url_base = URL_CIRCLE
-        params = {
-            "key": KEY,
-            "level": LEVEL,
-            "location": tile["location"],
-            "radius": str(tile["radius"]),
-            "extensions": "all",
-            "output": "json",
+def corrected_target(now: datetime) -> datetime:
+    """把实际执行时刻纠偏为北京时间的目标 15 分钟整刻。"""
+    local_now = now.astimezone(TZ) if now.tzinfo else now.replace(tzinfo=TZ)
+    shifted = local_now + timedelta(minutes=SCHEDULE_LEAD_MINUTES)
+    floored = shifted.replace(second=0, microsecond=0)
+    return floored - timedelta(minutes=floored.minute % INTERVAL_MINUTES)
+
+
+def in_daily_window(target: datetime) -> bool:
+    """当天接受 00:00 到 23:45（含）之间的目标整刻。"""
+    minute_of_day = target.hour * 60 + target.minute
+    return TARGET_WINDOW_START_MINUTES <= minute_of_day <= TARGET_WINDOW_END_MINUTES
+
+
+def to_text(value: Any) -> str:
+    return "" if value is None else str(value)
+
+
+def redact(value: str, secrets: list[str]) -> str:
+    result = value
+    for secret in secrets:
+        if secret:
+            result = result.replace(secret, "***")
+    return result
+
+
+def redact_payload(value: Any, secrets: list[str]) -> Any:
+    if isinstance(value, str):
+        return redact(value, secrets)
+    if isinstance(value, list):
+        return [redact_payload(item, secrets) for item in value]
+    if isinstance(value, dict):
+        return {
+            redact(to_text(key), secrets): redact_payload(item, secrets)
+            for key, item in value.items()
         }
-        tag = tile["id"] + " circle"
-    elif tile.get("type") == "road":
-        url_base = URL_ROAD
-        params = {
-            "key": KEY,
-            "name": tile["name"],
-            "adcode": tile["adcode"],
-            "level": LEVEL,
-            "extensions": "all",
-            "output": "json",
-        }
-        tag = tile["id"] + " road"
-    else:
-        url_base = URL_RECT
-        params = {
-            "key": KEY,
-            "level": LEVEL,
-            "rectangle": tile["rect"],
-            "extensions": "all",
-            "output": "json",
-        }
-        tag = tile["id"] + " rect"
-    url = url_base + "?" + urllib.parse.urlencode(params, safe=",;")
-    for attempt in range(retries + 1):
+    return value
+
+
+def validate_circle(circle: dict[str, Any]) -> tuple[str, int]:
+    label = to_text(circle.get("label")) or "圆形区域"
+    location = to_text(circle.get("location")).strip()
+    radius_text = to_text(circle.get("radius")).strip()
+
+    if not location:
+        raise ConfigError(f"{label}的 location 尚未填写")
+    if not radius_text:
+        raise ConfigError(f"{label}的 radius 尚未填写")
+
+    parts = [part.strip() for part in location.split(",")]
+    if len(parts) != 2:
+        raise ConfigError(f"{label}的 location 必须是“经度,纬度”")
+    try:
+        longitude, latitude = float(parts[0]), float(parts[1])
+    except ValueError as exc:
+        raise ConfigError(f"{label}的 location 包含非数字坐标") from exc
+    if not (-180.0 <= longitude <= 180.0 and -90.0 <= latitude <= 90.0):
+        raise ConfigError(f"{label}的经纬度超出有效范围")
+
+    try:
+        radius = int(radius_text)
+    except ValueError as exc:
+        raise ConfigError(f"{label}的 radius 必须是整数米") from exc
+    if not 1 <= radius <= 4999:
+        raise ConfigError(f"{label}的 radius 必须在 1 到 4999 米之间")
+
+    return location, radius
+
+
+def build_params(location: str, radius: int, key: str) -> dict[str, str]:
+    return {
+        "key": key,
+        "level": str(LEVEL),
+        "location": location,
+        "radius": str(radius),
+        "extensions": "all",
+        "output": "json",
+    }
+
+
+def request_circle_once(
+    location: str,
+    radius: int,
+    key: str,
+) -> tuple[bool, dict[str, Any] | None, str]:
+    """发起一次真实请求；不返回或打印包含 Key 的请求地址。"""
+    params = build_params(location, radius, key)
+    url = URL_CIRCLE + "?" + urllib.parse.urlencode(params, safe=",")
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": "hz-traffic-research/2.0"},
+    )
+
+    try:
+        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+            raw = response.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        detail = ""
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "hz-traffic-research/1.0"})
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                payload = json.loads(r.read().decode("utf-8"))
-            if payload.get("status") == "1":
-                return payload.get("trafficinfo") or {}
-            code = str(payload.get("infocode") or "")
-            log_error(f"{tag} api_fail info={payload.get('info')} code={code}")
-            if code == "10044" or "OVER_LIMIT" in str(payload.get("info") or ""):
-                EXHAUSTED.add(tile.get("type", "rect"))
-                return None        # 该接口今日已超限，不再重试
-        except Exception as e:
-            log_error(f"{tag} attempt{attempt} exc={e!r}")
-        if attempt < retries:
-            time.sleep(2 * (attempt + 1))
-    return None
+            detail = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        message = f"HTTP {exc.code}: {detail or exc.reason}"
+        return False, None, redact(message, [key])
+    except Exception as exc:
+        message = f"请求异常 {type(exc).__name__}: {exc}"
+        return False, None, redact(message, [key])
+
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return False, None, redact(f"响应不是有效 JSON: {raw}", [key])
+
+    if not isinstance(payload, dict):
+        return False, None, "响应 JSON 顶层不是对象"
+
+    if str(payload.get("status")) == "1":
+        info = payload.get("trafficinfo")
+        if not isinstance(info, dict):
+            info = {}
+        return True, info, ""
+
+    infocode = to_text(payload.get("infocode"))
+    info_text = to_text(payload.get("info")) or "未知错误"
+    return False, payload, redact(f"API 错误 info={info_text}, infocode={infocode}", [key])
 
 
-def log_error(msg):
+def log_error(message: str) -> None:
     os.makedirs(LOG_DIR, exist_ok=True)
-    with open(os.path.join(LOG_DIR, "errors.log"), "a", encoding="utf-8") as f:
-        f.write(f"{datetime.now(TZ):%Y-%m-%d %H:%M:%S}\t{msg}\n")
+    path = os.path.join(LOG_DIR, "errors.log")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(f"{datetime.now(TZ):%Y-%m-%d %H:%M:%S}\t{message}\n")
 
 
-def append_csv(path, header, rows):
+def new_state() -> dict[str, Any]:
+    return {
+        "version": STATE_VERSION,
+        "usage": {},
+        "completed": {},
+    }
+
+
+def load_state() -> dict[str, Any]:
+    if not os.path.exists(STATE_PATH):
+        return new_state()
+    try:
+        with open(STATE_PATH, "r", encoding="utf-8") as handle:
+            loaded = json.load(handle)
+    except Exception as exc:
+        raise ConfigError(f"无法读取状态文件 {STATE_PATH}: {exc}") from exc
+
+    # 旧版采集器的状态只含切片时间，直接按全新状态开始，不复用旧计数。
+    if not isinstance(loaded, dict) or loaded.get("version") != STATE_VERSION:
+        return new_state()
+    if not isinstance(loaded.get("usage"), dict) or not isinstance(loaded.get("completed"), dict):
+        raise ConfigError(f"状态文件 {STATE_PATH} 格式错误")
+    return loaded
+
+
+def save_state(state: dict[str, Any]) -> None:
+    os.makedirs(DATA_DIR, exist_ok=True)
+    temp_path = STATE_PATH + ".tmp"
+    with open(temp_path, "w", encoding="utf-8") as handle:
+        json.dump(state, handle, ensure_ascii=False, indent=2, sort_keys=True)
+        handle.write("\n")
+    os.replace(temp_path, STATE_PATH)
+
+
+def consume_call_budget(
+    state: dict[str, Any],
+    quota_day: str,
+    key_label: str,
+) -> bool:
+    day_usage = state["usage"].setdefault(quota_day, {})
+    used = int(day_usage.get(key_label, 0))
+    if used >= MAX_CALLS_PER_KEY_PER_DAY:
+        return False
+    day_usage[key_label] = used + 1
+    # 先记账，再发请求，进程中途退出时也不会漏掉已经消耗的配额。
+    save_state(state)
+    return True
+
+
+def fetch_with_retry(
+    circle: dict[str, Any],
+    location: str,
+    radius: int,
+    key: str,
+    state: dict[str, Any],
+    quota_day: str,
+    before_attempt: Callable[[], bool],
+) -> tuple[dict[str, Any] | None, str]:
+    key_label = to_text(circle.get("key_env"))
+    label = to_text(circle.get("label"))
+    last_error = "未知错误"
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        if not before_attempt():
+            return None, f"{label}调用额度已用尽（每 Key 每日最多 {MAX_CALLS_PER_KEY_PER_DAY} 次）"
+
+        success, payload, error = request_circle_once(location, radius, key)
+        if success:
+            return payload, ""
+        last_error = error
+        infocode = ""
+        if isinstance(payload, dict):
+            infocode = to_text(payload.get("infocode"))
+        if infocode in NON_RETRYABLE_INFOCODES or attempt == MAX_ATTEMPTS:
+            break
+        time.sleep(attempt)
+
+    return None, f"{label}请求失败（{key_label}）：{last_error}"
+
+
+def csv_path_for(target: datetime) -> str:
+    return os.path.join(DATA_DIR, f"滨江_{target:%Y-%m-%d}.csv")
+
+
+def validate_csv_header(path: str) -> None:
+    if not os.path.exists(path):
+        return
+    with open(path, "r", newline="", encoding="utf-8-sig") as handle:
+        reader = csv.reader(handle)
+        header = next(reader, None)
+    if header != EXPECTED_HEADER:
+        raise ConfigError(f"已有文件表头不符合要求，拒绝追加: {path}")
+
+
+def csv_contains_target(path: str, target_text: str) -> bool:
+    if not os.path.exists(path):
+        return False
+    validate_csv_header(path)
+    with open(path, "r", newline="", encoding="utf-8-sig") as handle:
+        reader = csv.reader(handle)
+        next(reader, None)
+        for row in reader:
+            if row and row[0] == target_text:
+                return True
+    return False
+
+
+def write_csv(path: str, rows: list[list[str]]) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    exists = os.path.exists(path)
+    if exists:
+        validate_csv_header(path)
+    else:
+        mode = "w"
+        encoding = "utf-8-sig"
+        with open(path, mode, newline="", encoding=encoding) as handle:
+            writer = csv.writer(handle)
+            writer.writerow(EXPECTED_HEADER)
+            if rows:
+                writer.writerows(rows)
+        return
+
     if not rows:
         return
-    new_file = not os.path.exists(path)
-    with open(path, "a", newline="", encoding="utf-8-sig") as f:
-        w = csv.writer(f)
-        if new_file:
-            w.writerow(header)
-        w.writerows(rows)
+    # 追加时使用普通 UTF-8，避免在文件中间重复写入 BOM。
+    with open(path, "a", newline="", encoding="utf-8") as handle:
+        csv.writer(handle).writerows(rows)
 
 
-def read_state():
-    path = os.path.join(DATA_DIR, "_state.json")
-    if os.path.exists(path):
-        try:
-            return json.load(open(path, encoding="utf-8"))
-        except Exception:
-            return {}
-    return {}
+def normalized_rows(
+    infos: list[dict[str, Any]],
+    target_text: str,
+) -> list[list[str]]:
+    rows: list[list[str]] = []
+    seen: set[tuple[str, ...]] = set()
 
-
-def write_state(state):
-    with open(os.path.join(DATA_DIR, "_state.json"), "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=1)
-
-
-def run_once():
-    if not KEY:
-        print("错误：未设置 AMAP_KEY 环境变量", file=sys.stderr)
-        sys.exit(2)
-
-    now = datetime.now(TZ)
-    ts = now.strftime("%Y-%m-%d %H:%M:%S")
-    day = now.strftime("%Y-%m-%d")
-
-    tiles = build_tiles()
-
-    # 日配额护栏：高级服务按接口分别 100 次/日，每个接口单独记账，接近 98 次即跳过
-    def read_used(kind):
-        path = os.path.join(DATA_DIR, f'_usage_{day}_{kind}.txt')
-        if os.path.exists(path):
-            try:
-                return int(open(path).read().strip() or 0)
-            except ValueError:
-                return 0
-        return 0
-
-    def write_used(kind, value):
-        with open(os.path.join(DATA_DIR, f'_usage_{day}_{kind}.txt'), 'w') as f:
-            f.write(str(value))
-
-    tile_rows, road_rows = [], []
-    seen = set()   # 跨切片去重：lcodes
-    stats = collections.defaultdict(int)   # 本轮各接口实际调用次数
-
-    # 间隔门控改用「距上次采集的分钟数」判断，而不是判断当前分钟是否为整刻。
-    # GitHub Actions 的定时触发会有数分钟到十几分钟漂移，按整刻判断会整轮跳过。
-    state = read_state()
-    for t in tiles:
-        kind = t.get("type", "rect")
-        every = t.get("every", INTERVAL_MIN)
-        last = state.get(t["id"])
-        if last:
-            try:
-                gap = (now - datetime.strptime(last, "%Y-%m-%d %H:%M:%S").replace(tzinfo=TZ)).total_seconds() / 60
-            except ValueError:
-                gap = 999
-            if gap < every * 0.6:
-                print(f"[{ts}] skip {t['id']}: 距上次仅 {gap:.0f} 分钟（阈值 {every*0.6:.0f}）", flush=True)
-                continue
-        if kind in EXHAUSTED:
-            print(f"[{ts}] skip {t['id']}: {kind} 接口今日已超限（10044）", flush=True)
-            continue
-        used = read_used(kind) + stats[kind]
-        if used + 1 > 98:
-            print(f"[{ts}] skip {t['id']}: {kind} 接口今日已达 {used} 次", flush=True)
-            continue
-
-        info = fetch(t)
-        stats[kind] += 1
-        time.sleep(0.4)  # 控速
-        if info is None:
-            continue
-
-        ev = info.get("evaluation") or {}
+    for info in infos:
         roads = info.get("roads") or []
-        where = (t.get("rect")
-                 or (f"{t.get('location')} r={t.get('radius')}" if t.get("type") == "circle" else "")
-                 or t.get("name", ""))
-        state[t["id"]] = ts
-        tile_rows.append([
-            ts, t["id"], where,
-            ev.get("status", ""), ev.get("description", ""),
-            ev.get("expedite", ""), ev.get("congested", ""),
-            ev.get("blocked", ""), ev.get("unknown", ""),
-            len(roads),
-        ])
-
-        for rd in roads:
-            lcodes = rd.get("lcodes") or ""
-            direction = rd.get("direction") or ""
-            key = lcodes
-            if not lcodes or key in seen:
+        if not isinstance(roads, list):
+            continue
+        for road in roads:
+            if not isinstance(road, dict):
                 continue
-            seen.add(key)
-            road_rows.append([
-                ts, t["id"], lcodes, direction, rd.get("name", ""),
-                rd.get("status", ""), STATUS_MAP.get(rd.get("status", ""), ""),
-                rd.get("speed", ""), rd.get("angle", ""),
+
+            direction = to_text(road.get("direction"))
+            name = to_text(road.get("name"))
+            status_code = to_text(road.get("status"))
+            status_text = STATUS_MAP.get(status_code, "")
+            angle = to_text(road.get("angle"))
+            lcodes = to_text(road.get("lcodes"))
+
+            if lcodes:
+                identity = ("lcodes", lcodes, direction)
+            else:
+                identity = ("fields", name, direction, status_code, angle)
+            if identity in seen:
+                continue
+            seen.add(identity)
+
+            rows.append([
+                target_text,
+                direction,
+                name,
+                status_code,
+                status_text,
+                angle,
             ])
 
-    append_csv(
-        os.path.join(DATA_DIR, f"tiles_{day}.csv"),
-        ["ts", "tile_id", "rect", "eval_status", "eval_desc",
-         "expedite_pct", "congested_pct", "blocked_pct", "unknown_pct", "n_roads"],
-        tile_rows,
+    return rows
+
+
+def validate_formal_environment(
+    circles: list[dict[str, Any]],
+) -> tuple[list[tuple[dict[str, Any], str, int, str]], dict[str, str]]:
+    validated: list[tuple[dict[str, Any], str, int, str]] = []
+    keys: dict[str, str] = {}
+    for circle in circles:
+        location, radius = validate_circle(circle)
+        key_label = to_text(circle.get("key_env"))
+        key = os.environ.get(key_label, "").strip()
+        if not key:
+            raise ConfigError(f"未设置环境变量 {key_label}")
+        validated.append((circle, location, radius, key))
+        keys[key_label] = key
+    return validated, keys
+
+
+def run_formal_collection() -> int:
+    now = datetime.now(TZ)
+    target = corrected_target(now)
+    target_text = target.strftime("%Y-%m-%d %H:%M")
+
+    if not in_daily_window(target):
+        print(f"[{now:%Y-%m-%d %H:%M:%S}] 目标整刻 {target_text} 不在 00:00-23:45 内，跳过")
+        return 0
+
+    state = load_state()
+    if state["completed"].get(target_text):
+        print(f"目标整刻 {target_text} 已采集，跳过")
+        return 0
+
+    path = csv_path_for(target)
+    if csv_contains_target(path, target_text):
+        state["completed"][target_text] = True
+        save_state(state)
+        print(f"目标整刻 {target_text} 已存在于 {path}，仅补齐状态")
+        return 0
+
+    try:
+        validated_circles, _ = validate_formal_environment(CIRCLES)
+    except ConfigError as exc:
+        print(f"配置错误：{exc}", file=sys.stderr)
+        return 2
+
+    quota_day = now.strftime("%Y-%m-%d")
+    infos: list[dict[str, Any]] = []
+    errors: list[str] = []
+
+    for circle, location, radius, key in validated_circles:
+        key_label = to_text(circle.get("key_env"))
+        info, error = fetch_with_retry(
+            circle=circle,
+            location=location,
+            radius=radius,
+            key=key,
+            state=state,
+            quota_day=quota_day,
+            before_attempt=lambda label=key_label: consume_call_budget(
+                state, quota_day, label
+            ),
+        )
+        if error:
+            errors.append(error)
+        elif info is not None:
+            infos.append(info)
+
+    if errors:
+        message = f"{target_text} 本轮未写入：" + "；".join(errors)
+        log_error(message)
+        print(message, file=sys.stderr)
+        return 1
+
+    try:
+        rows = normalized_rows(infos, target_text)
+        write_csv(path, rows)
+        state["completed"][target_text] = True
+        save_state(state)
+    except Exception as exc:
+        message = f"{target_text} 写入失败：{exc}"
+        log_error(message)
+        print(message, file=sys.stderr)
+        return 1
+
+    print(f"{target_text} 采集完成：{len(rows)} 行，写入 {path}")
+    return 0
+
+
+def run_debug(circle: dict[str, Any], key: str) -> int:
+    """只查询第一个圆，不读写正式状态、CSV 或错误日志。"""
+    try:
+        location, radius = validate_circle(circle)
+    except ConfigError as exc:
+        print(f"配置错误：{exc}", file=sys.stderr)
+        return 2
+
+    success, payload, error = request_circle_once(location, radius, key)
+    clean_payload = redact_payload(payload, [key]) if payload is not None else None
+
+    if clean_payload is not None:
+        print(json.dumps(clean_payload, ensure_ascii=False, indent=2))
+
+    if success:
+        print("调试请求成功")
+        return 0
+
+    print(redact(error, [key]), file=sys.stderr)
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="杭州滨江双圆路况采集")
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="执行一次采集",
     )
-    append_csv(
-        os.path.join(DATA_DIR, f"roads_{day}.csv"),
-        ["ts", "tile_id", "lcodes", "direction", "name",
-         "status_code", "status_text", "speed_kmh", "angle"],
-        road_rows,
+    parser.add_argument(
+        "--key",
+        metavar="APIKEY",
+        help="调试模式：使用该明文 Key 只查询第一个圆，不写正式数据",
     )
+    args = parser.parse_args(argv)
 
-    # 按接口分别累计当日调用数
-    for kind, n in stats.items():
-        if n:
-            write_used(kind, read_used(kind) + n)
-    write_state(state)
+    if not args.once:
+        parser.error("当前只支持 --once 模式")
 
-    ok = len(tile_rows)
-    print(f"[{ts}] tiles_ok={ok}/{len(tiles)} roads={len(road_rows)}", flush=True)
+    if args.key is not None:
+        key = args.key.strip()
+        if not key:
+            parser.error("--key 不能为空")
+        return run_debug(CIRCLES[0], key)
 
-
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--once", action="store_true", help="跑一轮")
-    ap.add_argument("--loop", action="store_true", help="常驻循环（每5分钟）")
-    args = ap.parse_args()
-
-    os.makedirs(DATA_DIR, exist_ok=True)
-    if args.loop:
-        while True:
-            try:
-                run_once()
-            except SystemExit:
-                pass
-            except Exception as e:
-                log_error(f"loop exc={e!r}")
-            time.sleep(max(1, INTERVAL_MIN * 60 - int(time.time()) % (INTERVAL_MIN * 60)))
-    else:
-        run_once()
+    return run_formal_collection()
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

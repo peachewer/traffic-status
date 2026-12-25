@@ -1,0 +1,63 @@
+name: 杭州滨江双圆路况采集
+
+on:
+  schedule:
+    # 每 15 分钟触发一次；脚本按 +8 分钟后向下取整整刻。
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: hz-traffic-collect
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 准备 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 采集一轮
+        working-directory: hz-traffic
+        env:
+          AMAP_KEY1: ${{ secrets.AMAP_KEY1 }}
+          AMAP_KEY2: ${{ secrets.AMAP_KEY2 }}
+        run: python collect.py --once
+
+      - name: 提交数据
+        if: always()
+        run: |
+          set -euo pipefail
+          git config user.name "hz-traffic-bot"
+          git config user.email "hz-traffic-bot@users.noreply.github.com"
+
+          git add -- hz-traffic/data hz-traffic/logs
+          if git diff --staged --quiet; then
+            echo "本轮无新增数据，跳过提交"
+            exit 0
+          fi
+
+          git commit -m "data: $(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M') 滨江路况"
+
+          for attempt in 1 2 3; do
+            if git pull --rebase --autostash origin "${GITHUB_REF_NAME}"; then
+              if git push origin "HEAD:${GITHUB_REF_NAME}"; then
+                exit 0
+              fi
+            else
+              git rebase --abort || true
+            fi
+            sleep $((attempt * 5))
+          done
+
+          echo "数据推送失败" >&2
+          exit 1
