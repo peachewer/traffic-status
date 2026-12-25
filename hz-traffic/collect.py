@@ -43,13 +43,13 @@ CIRCLES = [
     {
         "label": "第一个圆",
         "location": "120.170729,30.274322",
-        "radius": "5000",
+        "radius": "4999",
         "key_env": "AMAP_KEY1",
     },
     {
         "label": "第二个圆",
         "location": "120.188361,30.172986",
-        "radius": "5000",
+        "radius": "4999",
         "key_env": "AMAP_KEY2",
     },
 ]
